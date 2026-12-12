@@ -10,9 +10,9 @@ from recorder import Recorder
 
 D = 15                 # ship size
 ALPHA = 0.1            # detector alpha
-NUM_SHIPS = 1000          # number of random ships
-RUNS_PER_SHIP = 4      # runs per ship (each run is done by BOTH bots)
-OUT_DIR = "data_set"  # output folder
+NUM_SHIPS = 2          # number of random ships
+RUNS_PER_SHIP = 5      # runs per ship (each run is done by BOTH bots)
+OUT_DIR = "data_test"  # output folder
 SHIP_OFFSET = 0        # first ship id (change if you do several runs you want to merge later)
 VERIFY_ONLY = False    # True = skip generation and just check the data already in OUT_DIR
 
@@ -48,7 +48,7 @@ def generate(out_dir, num_ships, runs_per_ship, ship_offset):
             for bot_id, run_bot in BOTS:
                 rec = Recorder()
                 result = run_bot(ship, loc, lost, ALPHA, pf, recorder=rec)
-                outcome, total_moves = result[0], result[1]
+                outcome, total_moves = result[0], int(result[1])
                 if outcome != 0 or len(rec.step) == 0:
                     continue    #bot failed episode
 

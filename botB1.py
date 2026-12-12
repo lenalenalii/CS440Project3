@@ -62,7 +62,8 @@ def print_probMatrix(probMatrix, open_squares, LocBot, LostBot):
     print()
 
 
-def run_botB1(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, verbose = False, recorder = None):
+
+def run_botB1(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, travelCost = 1.0, verbose = False, recorder = None):
     outcome = -1
     distance_traveled = 0
     scans = 0
@@ -79,13 +80,23 @@ def run_botB1(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, verbose 
 
     prob_matrix[LocBot[0]][LocBot[1]] = 0
 
-    while LocBot != LostBot:
+    while True:
         if verbose:
             ship.print_matrix(LocBot, LostBot)
 
         ping_outcome = run_detector(LocBot, LostBot, alpha)
         scans += 1
         total_cost += scanCost
+
+        # check if we've found lost bot
+        if LocBot == LostBot:
+            if verbose:
+                print("BOT FOUND LOST BOT!")
+            outcome = 0 # found lost bot
+            break
+        else:
+            prob_matrix[LocBot[0]][LocBot[1]] = 0
+
 
         if verbose:
             if ping_outcome == 1:
@@ -109,22 +120,24 @@ def run_botB1(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, verbose 
 
         for step in path[1:]:
             LocBot = step
-            distance_traveled += 1
-            total_cost += 1.0
-            if LocBot == LostBot:
-                if verbose:
-                    print("BOT FOUND LOST BOT!")
-                outcome = 0 # found lost bot
-                break
-            prob_matrix[LocBot[0]][LocBot[1]] = 0
-            if recorder: recorder.record(LocBot, prob_matrix, distance_traveled)
-
+            distance_traveled += travelCost
+            total_cost += travelCost
+            if recorder and step != path[-1]:
+                recorder.record(LocBot, prob_matrix, distance_traveled)
+            # if LocBot == LostBot:
+            #     if verbose:
+            #         print("BOT FOUND LOST BOT!")
+            #     outcome = 0 # found lost bot
+            #     break
+            # prob_matrix[LocBot[0]][LocBot[1]] = 0
             if verbose:
                 print("BOT MOVED TO", LocBot)
 
 
     if LocBot == LostBot:
         outcome = 0
+    else:
+        outcome = 1 # did not find lost bot ???
     return outcome, distance_traveled, scans, 0, total_cost, 0
 
 

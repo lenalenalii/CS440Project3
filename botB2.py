@@ -3,6 +3,7 @@ from Map_Generation import Ship
 from pathfinder import Pathfinder
 import random
 
+
 # Overall Goal: Reduce Expected Cost. We take the top two highest probability candidates and use an expected cost calculation to
 # find which going to first would overall reduce our cost. i.e. is it better to go to A and then B or B and then A. We want to ping at
 # the first destination we choose since it is cheap (0.5 vs 1 per move) and the result updates the whole prob matrix. That means we
@@ -16,6 +17,7 @@ def getEuclideanDistance(point1, point2):
 
 def getPingProb(PointA, PointB, a):
     return pow(math.e, -a * (getEuclideanDistance(PointA, PointB) - 1))
+
 
 # the actual detector. this is the ONLY place the real lostbot location gets used.
 # rolls a random number: if it lands under the ping chance we get a ping (1), otherwise no ping (0)
@@ -38,6 +40,7 @@ def update_probMatrix(LocBot, probMatrix, open_squares, outcome, alpha):
     for (r, c) in open_squares:
         probMatrix[r][c] /= total
 
+
 # verbose helper, prints the prob matrix as percentages
 def print_probMatrix(probMatrix, open_squares, LocBot, LostBot):
     open_set = set(open_squares)
@@ -55,6 +58,7 @@ def print_probMatrix(probMatrix, open_squares, LocBot, LostBot):
     print("sum =", round(sum(probMatrix[r][c] for (r, c) in open_squares) * 100, 2), "%")
     print()
 
+
 def beats(new_prob, new_dist, current_best_prob, current_best_dist):
     # if the probabilities are basically equal (float noise), the closer cell wins
     probs_are_tied = math.isclose(new_prob, current_best_prob, rel_tol=1e-9)
@@ -64,14 +68,14 @@ def beats(new_prob, new_dist, current_best_prob, current_best_dist):
     # otherwise the higher probability wins
     return new_prob > current_best_prob
 
+
 def find_top_two(prob_matrix, open_squares, locbot):
-    A = None        # cell with the highest probability so far
-    B = None        # cell with the second highest so far
-    P_A = -1        # A's probability
-    P_B = -1        # B's probability
+    A = None  # cell with the highest probability so far
+    B = None  # cell with the second highest so far
+    P_A = -1  # A's probability
+    P_B = -1  # B's probability
     D_A = float('inf')  # distance from the bot to A
     D_B = float('inf')  # distance from the bot to B
-
 
     for (r, c) in open_squares:
         p = prob_matrix[r][c]
@@ -86,7 +90,8 @@ def find_top_two(prob_matrix, open_squares, locbot):
 
     return A, B
 
-def get_target(prob_matrix, open_squares, locbot, verbose = False):
+
+def get_target(prob_matrix, open_squares, locbot, verbose=False):
     loc_a, loc_b = find_top_two(prob_matrix, open_squares, locbot)
     p_a = prob_matrix[loc_a[0]][loc_a[1]]
     p_b = prob_matrix[loc_b[0]][loc_b[1]]
@@ -118,13 +123,13 @@ def get_target(prob_matrix, open_squares, locbot, verbose = False):
         return loc_b, loc_a
 
 
-def run_botB2(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, travelCost = 1, verbose = False, recorder = None):
+def run_botB2(ship, LocBot, LostBot, alpha, pathfinder, scanCost=0.5, travelCost=1, verbose=False, recorder = None):
     outcome = -1
     distance_traveled = 0
     scans = 0
     total_cost = 0.0
 
-    #initialization. Creates prob matrix, sets all open spots to 1, and sets current locbot position to 0
+    # initialization. Creates prob matrix, sets all open spots to 1, and sets current locbot position to 0
     prob_matrix = [[0 for _ in range(ship.D)] for _ in range(ship.D)]
     open_squares = ship.get_open_squares()
     for square in open_squares:
@@ -132,13 +137,22 @@ def run_botB2(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, travelCo
 
     prob_matrix[LocBot[0]][LocBot[1]] = 0
 
-    while LocBot != LostBot:
+    while True:
         if verbose:
             ship.print_matrix(LocBot, LostBot)
 
         ping_outcome = run_detector(LocBot, LostBot, alpha)
         scans += 1
         total_cost += scanCost
+
+        # check if we've found lost bot
+        if LocBot == LostBot:
+            if verbose:
+                print("BOT FOUND LOST BOT!")
+            outcome = 0  # found lost bot
+            break
+        else:
+            prob_matrix[LocBot[0]][LocBot[1]] = 0
 
         if verbose:
             if ping_outcome == 1:
@@ -171,20 +185,21 @@ def run_botB2(ship, LocBot, LostBot, alpha, pathfinder, scanCost = 0.5, travelCo
             LocBot = step
             distance_traveled += 1
             total_cost += travelCost
-            if LocBot == LostBot:
-                if verbose:
-                    print("BOT FOUND LOST BOT!")
-                outcome = 0 # found lost bot
-                break
-            prob_matrix[LocBot[0]][LocBot[1]] = 0
-            if recorder: recorder.record(LocBot, prob_matrix, distance_traveled)
-            
+            if recorder and step != path[-1]:
+                recorder.record(LocBot, prob_matrix, distance_traveled)
+            # if LocBot == LostBot:
+            #     if verbose:
+            #         print("BOT FOUND LOST BOT!")
+            #     outcome = 0 # found lost bot
+            #     break
+            # prob_matrix[LocBot[0]][LocBot[1]] = 0
             if verbose:
                 print("BOT MOVED TO", LocBot)
 
-
     if LocBot == LostBot:
         outcome = 0
+    else:
+        outcome = 1  # did not find lost bot
     return outcome, distance_traveled, scans, 0, total_cost, 0
 
 
