@@ -8,7 +8,7 @@ import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 import matplotlib.pyplot as plt
 from pathlib import Path
-from collections import deque
+from collections import defaultdict
 
 # Check if GPU is available
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -34,7 +34,7 @@ class ResidualBlock(nn.Module):
         out += identity  # Skip connection
         return self.relu(out)
 
-class BotNet(nn.Module):
+class LargeNet(nn.Module):
     """ResNet-style CNN for predicting remaining steps until the lost bot is found."""
 
     def __init__(
@@ -42,10 +42,11 @@ class BotNet(nn.Module):
         input_channels = 3,
         grid_size = 15,
         base_channels = 32,
+        end_channels = 8,
         num_blocks = 6,
         output_size = 1,
-        dropout = 0.25,
-        initial_bias = 40
+        # dropout = 0.1,
+        initial_bias = 50
     ):
         super().__init__()
 
@@ -61,19 +62,25 @@ class BotNet(nn.Module):
             *[ResidualBlock(base_channels) for _ in range(num_blocks)]
         )
 
-        # Pool before MLP head
-        self.avg_pool = nn.AdaptiveAvgPool2d(1)
-        self.max_pool = nn.AdaptiveMaxPool2d(1)
+        # Reduce channels and dimensions before pooling, should go from 15x15 to 8x8 to 4x4
+        self.reducer = nn.Sequential(
+            nn.Conv2d(base_channels, end_channels, kernel_size=5, stride=2, padding=2, bias=False),
+            nn.BatchNorm2d(end_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(end_channels, end_channels, kernel_size=5, stride=2, padding=2, bias=False),
+            nn.BatchNorm2d(end_channels),
+            nn.ReLU(inplace=True),
+        )
 
         # MLP head
         self.mlp = nn.Sequential(
-            nn.Linear(base_channels * 2, 64),
+            nn.Flatten(),
+            nn.Linear(end_channels * 4 * 4, 64),
             nn.ReLU(inplace=True),
-            nn.Dropout(dropout),
             nn.Linear(64, 32),
             nn.ReLU(inplace=True),
             nn.Linear(32, output_size),
-            nn.Softplus(),  # Smooth, strictly non-negative output
+            nn.Softplus()
         )
 
         self.initialize_weights(initial_bias)
@@ -99,18 +106,67 @@ class BotNet(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.stem(x)
         x = self.res_blocks(x)
-
-        # Apply both average and max pooling, then concatenate
-        avg_pooled = self.avg_pool(x).flatten(1)
-        max_pooled = self.max_pool(x).flatten(1)
-        x = torch.cat([avg_pooled, max_pooled], dim=1)
+        x = self.reducer(x)
         return self.mlp(x)
 
+class SmallNet(nn.Module):
+    """Smaller CNN for predicting remaining steps until the lost bot is found."""
+
+    def __init__(
+            self,
+            input_channels = 3,
+            grid_size = 15,
+            base_channels = 16,
+            end_channels = 4,
+            output_size = 1,
+            dropout = 0.1,
+            initial_bias = 50
+        ):
+            super().__init__()
+            self.stem = nn.Sequential(
+                nn.Conv2d(input_channels, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(base_channels),
+                nn.ReLU(inplace=True),
+            )
+
+            self.body = nn.Sequential(
+                nn.Conv2d(base_channels, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(base_channels),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(base_channels, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(base_channels),
+                nn.ReLU(inplace=True),
+            )
+
+            self.head = nn.Sequential(
+                nn.Conv2d(base_channels, 8, kernel_size=3, stride=1, padding=1, bias=False),
+                nn.BatchNorm2d(8),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(8, end_channels, kernel_size=5, stride=2, padding=2, bias=False),
+                nn.BatchNorm2d(end_channels),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(end_channels, end_channels, kernel_size=5, stride=2, padding=2, bias=False),
+                nn.BatchNorm2d(end_channels),
+                nn.ReLU(inplace=True),
+                nn.AdaptiveAvgPool2d(1),
+                nn.Flatten(1),
+                nn.Linear(end_channels, 4),
+                nn.ReLU(inplace=True),
+                nn.Dropout(dropout),
+                nn.Linear(4, output_size),
+                nn.Softplus(),  # Smooth, strictly non-negative output
+            )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.stem(x)
+        x = self.body(x)
+        x = self.head(x)
+        return x
 
 # create dataset for loading to model
 
 class ShipSearchDataset(Dataset):
-    def __init__(self, indices, boards, ship_id, bot_pos, prob, moves_left, scale_prob=False, augment=True):
+    def __init__(self, indices, boards, ship_id, bot_pos, prob, moves_left, scale_prob=True, augment=True):
         self.indices = indices
         self.boards = boards
         self.ship_id = ship_id
@@ -133,7 +189,7 @@ class ShipSearchDataset(Dataset):
         # Channel 1 - Knowledge base probability map
         belief = self.prob[idx].astype(np.float32)
         if self.scale_prob:
-            # Rescale so uniform belief ~ 1.0 per open cell instead of ~0.008 for better initial learning
+            # Multiply by # of open cells so uniform belief ~ 1.0 per open cell for better initial learning
             belief = belief * max(ship.sum(), 1.0)
 
         # Channel 2 - One-hot matrix indicating bot position
@@ -141,7 +197,7 @@ class ShipSearchDataset(Dataset):
         r, c = int(self.bot_pos[idx, 0]), int(self.bot_pos[idx, 1])
         bot_grid[r, c] = 1.0
 
-        # Stack into (3, 15, 15)
+        # Stack into final 3x15x15 output tensor
         state = np.stack([ship, belief, bot_grid], axis=0)
 
         # Add data augmentation through random rotations and horizontal flips
@@ -154,6 +210,7 @@ class ShipSearchDataset(Dataset):
                 state = np.flip(state, axis=2)
             state = np.ascontiguousarray(state)
         target = np.float32(self.moves_left[idx])
+        # print(target)
 
         return torch.from_numpy(state), torch.tensor(target, dtype=torch.float32)
 
@@ -165,6 +222,7 @@ def train_epoch(model, dataloader, optimizer, criterion, device):
     total_error = 0.0
     n_samples = 0
 
+    first_batch = True # Flag to indicate the first batch for debugging
     for states, targets in dataloader:
         states = states.to(device, non_blocking=True)
         #targets = targets.to(device, non_blocking=True).view(-1, 1)
@@ -173,6 +231,10 @@ def train_epoch(model, dataloader, optimizer, criterion, device):
         #outputs = model(states)
         #print(outputs.shape)
         outputs = model(states).view(-1)   # force shape (B,)
+        if first_batch:
+            print(f"First batch outputs: {outputs}")
+            print(f"First batch targets: {targets}")
+            first_batch = False
         targets = targets.to(device).float().view(-1) # force shape (B,)
         #print(outputs.shape, targets.shape)
         #assert outputs.shape == targets.shape, f"Shape mismatch: {outputs.shape} vs {targets.shape}"
@@ -182,7 +244,7 @@ def train_epoch(model, dataloader, optimizer, criterion, device):
         nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip) # Included in case batches cause exploding gradients
         optimizer.step()
 
-        total_loss += loss.item() * states.size(0) # multiply by batch size because Huber returns mean loss over batch, not total
+        total_loss += loss.item() * states.size(0) # multiply by batch size because this returns mean loss over batch, not total
         total_error += torch.abs(outputs - targets).sum().item()
         n_samples += states.size(0)
 
@@ -229,7 +291,7 @@ def make_plots(history, test_loss, test_mae, out_dir):
     ax.axhline(test_loss, color="tab:green", linestyle=":", label=f"Test Loss ({test_loss:.3f})")
     ax.set_title("Loss Progression")
     ax.set_xlabel("Epoch")
-    ax.set_ylabel("Huber Loss")
+    ax.set_ylabel("Loss")
     ax.grid(True, alpha=0.3)
     ax.legend()
     fig.tight_layout()
@@ -250,42 +312,63 @@ def make_plots(history, test_loss, test_mae, out_dir):
     fig.savefig(Path(out_dir) / "mae_progression.png")
     plt.close(fig)
 
-def pick_states_from_episodes(indices, ep_id, max_states_per_episode = 4):
+def pick_states_from_episodes(indices, ep_id, max_states_per_episode = 4, rng=None):
+    if rng is None:
+        rng = np.random.default_rng()
     selected_indices = []
-    unique_episodes = np.zeros(len(np.unique(ep_id)), dtype=np.int32)
-    print(unique_episodes.shape)
-    for i in indices:
-        ep = ep_id[i]
-        if unique_episodes[ep] < max_states_per_episode:
-            selected_indices.append(i)
-            unique_episodes[ep] += 1
+
+    # unique_episodes = np.unique(ep_id[indices]) takes too long
+    # for ep in unique_episodes:
+    #     ep_indices = np.where(ep_id[indices] == ep)[0]
+    #     selected_indices.extend(rng.choice(indices[ep_indices], size=min(max_states_per_episode, len(ep_indices)), replace=False))
+
+    ep_groups = defaultdict(list)
+    for idx, ep in zip(indices, ep_id[indices]):
+        ep_groups[ep].append(idx)
+
+    for ep_indices in ep_groups.values():
+        selected_indices.extend(rng.choice(ep_indices, size=min(max_states_per_episode, len(ep_indices)), replace=False))
+
     return np.array(selected_indices, dtype=np.int32)
 
 if __name__ == "__main__":
     # Training setup
 
-    model = BotNet(input_channels=3, grid_size=15, num_blocks=4).to(device)
+    model = LargeNet(input_channels=3, grid_size=15).to(device)
+
+    decay_params = []
+    no_decay_params = []
+
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            if "bias" in name or "bn" in name:
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
 
     optimizer = torch.optim.AdamW( #AdamW optimizer with weight decay
-        model.parameters(),
+        [
+            {"params": decay_params, "weight_decay": 1e-2},
+            {"params": no_decay_params, "weight_decay": 0.0},
+        ],
         lr=1e-3,
         betas=(0.9, 0.999),
-        weight_decay=1e-2,
     )
 
     criterion = nn.L1Loss()
 
     # load data
+    dataset_dir = "./data_test"
 
-    boards = np.load("data_set/boards.npy")
-    bot_id = np.load("data_set/bot_id.npy")
-    bot_pos = np.load("data_set/bot_pos.npy")
-    ep_id = np.load("data_set/ep_id.npy")
-    episodes = np.load("data_set/episodes.npy")
-    moves_left = np.load("data_set/moves_left.npy")
-    prob = np.load("data_set/prob.npy")
-    ship_id = np.load("data_set/ship_id.npy")
-    step = np.load("data_set/step.npy")
+    boards = np.load(f"{dataset_dir}/boards.npy")
+    bot_id = np.load(f"{dataset_dir}/bot_id.npy")
+    bot_pos = np.load(f"{dataset_dir}/bot_pos.npy")
+    ep_id = np.load(f"{dataset_dir}/ep_id.npy")
+    episodes = np.load(f"{dataset_dir}/episodes.npy")
+    moves_left = np.load(f"{dataset_dir}/moves_left.npy")
+    prob = np.load(f"{dataset_dir}/prob.npy")
+    ship_id = np.load(f"{dataset_dir}/ship_id.npy")
+    step = np.load(f"{dataset_dir}/step.npy")
 
     # print("Boards shape:", boards.shape)
     # print("Bot ID shape:", bot_id.shape)
@@ -304,7 +387,7 @@ if __name__ == "__main__":
     # print("moves_left:", moves_left)
 
     # split ships into training, validation, and testing sets
-    rng = np.random.default_rng(seed=42)
+    rng = np.random.default_rng()
     unique_ships = np.unique(ship_id)
     rng.shuffle(unique_ships)
 
@@ -320,34 +403,45 @@ if __name__ == "__main__":
     #print("Validation ships:", val_ships)
     #print("Test ships:", test_ships)
 
+    slim_data = True
+    max_states_per_episode = 4
+
     # prefilter bot IDs for just bot 2, throw out bot 1 episodes
     is_bot2 = (bot_id == 2)
     train_idx = np.flatnonzero(is_bot2 & np.isin(ship_id, list(train_ships)))
     val_idx = np.flatnonzero(is_bot2 & np.isin(ship_id, list(val_ships)))
     test_idx = np.flatnonzero(is_bot2 & np.isin(ship_id, list(test_ships)))
 
-    # pick up to 4 states from each episode for training
-    #slimmed_train_idx = pick_states_from_episodes(train_idx, ep_id, max_states_per_episode=10)
-    #slimmed_val_idx = pick_states_from_episodes(val_idx, ep_id, max_states_per_episode=10)
-    #slimmed_test_idx = pick_states_from_episodes(test_idx, ep_id, max_states_per_episode=10)
-
     # print(train_idx)
     # print(val_idx)
     # print(test_idx)
 
-    print("Number of training indices:", len(train_idx))
-    print("Number of validation indices:", len(val_idx))
-    print("Number of test indices:", len(test_idx))
-    #print("Number of slimmed training indices:", len(slimmed_train_idx))
-    #print("Number of slimmed validation indices:", len(slimmed_val_idx))
-    #print("Number of slimmed test indices:", len(slimmed_test_idx))
+    if slim_data:
+
+        # pick up to 4 states from each episode for training
+        slimmed_train_idx = pick_states_from_episodes(train_idx, ep_id, max_states_per_episode, rng=rng)
+        slimmed_val_idx = pick_states_from_episodes(val_idx, ep_id, max_states_per_episode, rng=rng)
+        slimmed_test_idx = pick_states_from_episodes(test_idx, ep_id, max_states_per_episode, rng=rng)
+
+        print("Number of slimmed training indices:", len(slimmed_train_idx))
+        print("Number of slimmed validation indices:", len(slimmed_val_idx))
+        print("Number of slimmed test indices:", len(slimmed_test_idx))
+
+        train_ds = ShipSearchDataset(slimmed_train_idx, boards, ship_id, bot_pos, prob, moves_left, augment=True)
+        val_ds = ShipSearchDataset(slimmed_val_idx, boards, ship_id, bot_pos, prob, moves_left, augment=False)
+        test_ds = ShipSearchDataset(slimmed_test_idx, boards, ship_id, bot_pos, prob, moves_left, augment=False)
+    
+    else:
+        print("Number of training indices:", len(train_idx))
+        print("Number of validation indices:", len(val_idx))
+        print("Number of test indices:", len(test_idx))
+
+        train_ds = ShipSearchDataset(train_idx, boards, ship_id, bot_pos, prob, moves_left, augment=True)
+        val_ds = ShipSearchDataset(val_idx, boards, ship_id, bot_pos, prob, moves_left, augment=False)
+        test_ds = ShipSearchDataset(test_idx, boards, ship_id, bot_pos, prob, moves_left, augment=False)
 
     # Build DataLoaders
     BATCH_SIZE = 256
-
-    train_ds = ShipSearchDataset(train_idx, boards, ship_id, bot_pos, prob, moves_left, augment=True)
-    val_ds = ShipSearchDataset(val_idx, boards, ship_id, bot_pos, prob, moves_left, augment=True)
-    test_ds = ShipSearchDataset(test_idx, boards, ship_id, bot_pos, prob, moves_left, augment=True)
 
     train_loader = DataLoader(
         train_ds,
@@ -403,7 +497,7 @@ if __name__ == "__main__":
     }
 
     for epoch in range(1, epochs + 1):
-        print("Training epoch", epoch)
+        # print("Training epoch", epoch)
         lr = optimizer.param_groups[0]['lr']
         train_loss, train_mae = train_epoch(model, train_loader, optimizer, criterion, device)
         val_loss, val_mae = evaluate(model, val_loader, criterion, device)
@@ -449,7 +543,7 @@ if __name__ == "__main__":
     model.eval()
 
     test_loss, test_mae = evaluate(model, test_loader, criterion, device)
-    print(f"FINAL TESTING ON 10 SHIPS")
+    print(f"FINAL TESTING ON {len(test_loader.dataset)} SHIPS")
     print(f"Test Loss: {test_loss:.3f} | Test MAE: {test_mae:.2f}")
 
     # Plotting training and validation metrics
