@@ -232,8 +232,8 @@ def train_epoch(model, dataloader, optimizer, criterion, device):
         #print(outputs.shape)
         outputs = model(states).view(-1)   # force shape (B,)
         if first_batch:
-            print(f"First batch outputs: {outputs}")
-            print(f"First batch targets: {targets}")
+            #print(f"First batch outputs: {outputs}")
+            #print(f"First batch targets: {targets}")
             first_batch = False
         targets = targets.to(device).float().view(-1) # force shape (B,)
         #print(outputs.shape, targets.shape)
@@ -312,7 +312,7 @@ def make_plots(history, test_loss, test_mae, out_dir):
     fig.savefig(Path(out_dir) / "mae_progression.png")
     plt.close(fig)
 
-def pick_states_from_episodes(indices, ep_id, max_states_per_episode = 4, rng=None):
+def pick_states_from_episodes(indices, ep_id, scheme = "by episode", max_states_per_episode = 4, rng=None):
     if rng is None:
         rng = np.random.default_rng()
     selected_indices = []
@@ -321,13 +321,18 @@ def pick_states_from_episodes(indices, ep_id, max_states_per_episode = 4, rng=No
     # for ep in unique_episodes:
     #     ep_indices = np.where(ep_id[indices] == ep)[0]
     #     selected_indices.extend(rng.choice(indices[ep_indices], size=min(max_states_per_episode, len(ep_indices)), replace=False))
+    if scheme == "by episode":
+        ep_groups = defaultdict(list)
+        for idx, ep in zip(indices, ep_id[indices]):
+            ep_groups[ep].append(idx)
 
-    ep_groups = defaultdict(list)
-    for idx, ep in zip(indices, ep_id[indices]):
-        ep_groups[ep].append(idx)
+        for ep_indices in ep_groups.values():
+            selected_indices.extend(rng.choice(ep_indices, size=min(max_states_per_episode, len(ep_indices)), replace=False))
 
-    for ep_indices in ep_groups.values():
-        selected_indices.extend(rng.choice(ep_indices, size=min(max_states_per_episode, len(ep_indices)), replace=False))
+    elif scheme == "uniform":
+        # uniformly sample from entire set of indices
+        number_to_select = max_states_per_episode * len(np.unique(ep_id[indices]))
+        selected_indices = rng.choice(indices, size=number_to_select, replace=False)
 
     return np.array(selected_indices, dtype=np.int32)
 
@@ -419,13 +424,21 @@ if __name__ == "__main__":
     if slim_data:
 
         # pick up to 4 states from each episode for training
-        slimmed_train_idx = pick_states_from_episodes(train_idx, ep_id, max_states_per_episode, rng=rng)
-        slimmed_val_idx = pick_states_from_episodes(val_idx, ep_id, max_states_per_episode, rng=rng)
-        slimmed_test_idx = pick_states_from_episodes(test_idx, ep_id, max_states_per_episode, rng=rng)
+        slimmed_train_idx = pick_states_from_episodes(train_idx, ep_id, scheme = "uniform", max_states_per_episode = max_states_per_episode, rng=rng)
+        slimmed_val_idx = pick_states_from_episodes(val_idx, ep_id, scheme = "uniform", max_states_per_episode = max_states_per_episode, rng=rng)
+        slimmed_test_idx = pick_states_from_episodes(test_idx, ep_id, scheme = "uniform", max_states_per_episode = max_states_per_episode, rng=rng)
 
         print("Number of slimmed training indices:", len(slimmed_train_idx))
         print("Number of slimmed validation indices:", len(slimmed_val_idx))
         print("Number of slimmed test indices:", len(slimmed_test_idx))
+
+        print("Average of moves_left in slimmed training set:", np.mean(moves_left[slimmed_train_idx]))
+        print("Average of moves_left in slimmed validation set:", np.mean(moves_left[slimmed_val_idx]))
+        print("Average of moves_left in slimmed test set:", np.mean(moves_left[slimmed_test_idx]))
+
+        print("Standard deviation of moves_left in slimmed training set:", np.std(moves_left[slimmed_train_idx]))
+        print("Standard deviation of moves_left in slimmed validation set:", np.std(moves_left[slimmed_val_idx]))
+        print("Standard deviation of moves_left in slimmed test set:", np.std(moves_left[slimmed_test_idx]))
 
         train_ds = ShipSearchDataset(slimmed_train_idx, boards, ship_id, bot_pos, prob, moves_left, augment=True)
         val_ds = ShipSearchDataset(slimmed_val_idx, boards, ship_id, bot_pos, prob, moves_left, augment=False)
