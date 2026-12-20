@@ -52,7 +52,10 @@ class LargeNet(nn.Module):
 
         # Lift input channels to higher-dim feature space
         self.stem = nn.Sequential(
-            nn.Conv2d(input_channels, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.Conv2d(input_channels, base_channels, kernel_size=1, stride=1, padding=0, bias=False),
+            nn.BatchNorm2d(base_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(base_channels, base_channels, kernel_size=3, stride=1, padding=1, bias=False),
             nn.BatchNorm2d(base_channels),
             nn.ReLU(inplace=True),
         )
@@ -148,11 +151,9 @@ class SmallNet(nn.Module):
                 nn.Conv2d(end_channels, end_channels, kernel_size=5, stride=2, padding=2, bias=False),
                 nn.BatchNorm2d(end_channels),
                 nn.ReLU(inplace=True),
-                nn.AdaptiveAvgPool2d(1),
                 nn.Flatten(1),
                 nn.Linear(end_channels, 4),
                 nn.ReLU(inplace=True),
-                nn.Dropout(dropout),
                 nn.Linear(4, output_size),
                 nn.Softplus(),  # Smooth, strictly non-negative output
             )
@@ -241,7 +242,7 @@ def train_epoch(model, dataloader, optimizer, criterion, device):
         
         loss = criterion(outputs, targets)
         loss.backward()
-        nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip) # Included in case batches cause exploding gradients
+        #nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip) # Included in case batches cause exploding gradients
         optimizer.step()
 
         total_loss += loss.item() * states.size(0) # multiply by batch size because this returns mean loss over batch, not total
@@ -252,25 +253,27 @@ def train_epoch(model, dataloader, optimizer, criterion, device):
     avg_error = total_error / n_samples
     return avg_loss, avg_error
 
-@torch.no_grad()
+#@torch.no_grad()
 def evaluate(model, loader, criterion, device):
     model.eval()
     total_loss = 0.0
     total_err = 0.0
     n_samples = 0
 
-    for states, targets in loader:
-        states = states.to(device, non_blocking=True)
-        targets = targets.to(device, non_blocking=True).view(-1, 1)
+    with torch.no_grad():
+        for states, targets in loader:
+            states = states.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True).view(-1, 1)
 
-        preds = model(states)
-        loss = criterion(preds, targets)
+            preds = model(states)
+            loss = criterion(preds, targets)
 
-        batch_n = states.size(0)
-        diff = preds - targets
-        total_loss += loss.item() * batch_n
-        total_err += torch.abs(diff).sum().item()
-        n_samples += batch_n
+            batch_n = states.size(0)
+            diff = preds - targets
+            total_loss += loss.item() * batch_n
+            total_err += torch.abs(diff).sum().item()
+            n_samples += batch_n
+            #print(f"Batch size: {batch_n}, Total samples: {n_samples}, Total loss: {total_loss:.4f}, Total error: {total_err:.4f}")
 
     avg_loss = total_loss / n_samples
     avg_error = total_err / n_samples
@@ -480,8 +483,8 @@ if __name__ == "__main__":
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Trainable parameters: {n_params:,}\n")
 
-    epochs = 40
-    patience = 40
+    epochs = 200
+    patience = 200
 
     # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
     #     optimizer, T_max=40, eta_min=1e-5
